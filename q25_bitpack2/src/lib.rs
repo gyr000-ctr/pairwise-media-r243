@@ -247,7 +247,150 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// LSB 优先的连续位流读取器：只持有载荷切片与栈上位缓冲，全程零堆分配。
+///
+/// 缓冲不足时优先一次补 4 字节；靠近载荷末端（剩不足 4 字节）逐字节补，
+/// 因此在任意长度的合法载荷上都不会越界。构造时保证载荷恰含 `64*w` 位，
+/// 取用次数也恰为 64 次，末端数据必然够用；`take` 中的 `get` 兜底仅作防御，
+/// 保证即使遇到构造异常的缓冲也不 panic。
+struct BitReader<'a> {
+    buf: &'a [u8],
+    acc: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, acc: 0, bits: 0 }
+    }
+
+    /// 取出低位在前的 w 位（1..=32），其余位整体向低位移动。
+    #[inline]
+    fn take(&mut self, w: u32) -> u32 {
+        if self.bits < w {
+            if self.buf.len() >= 4 {
+                let word = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                self.acc |= (word as u64) << self.bits;
+                self.bits += 32;
+                self.buf = &self.buf[4..];
+            } else {
+                let mut n = 0usize;
+                while self.bits < w {
+                    // 合法载荷下此处一定有字节；unwrap_or 纯为防御性不 panic。
+                    let byte = self.buf.get(n).copied().unwrap_or(0);
+                    self.acc |= (byte as u64) << self.bits;
+                    self.bits += 8;
+                    n += 1;
+                }
+                self.buf = &self.buf[n..];
+            }
+        }
+        let v = (self.acc & ((1u64 << w) - 1)) as u32;
+        self.acc >>= w;
+        self.bits -= w;
+        v
+    }
+}
+
+/// 解码一块，更新块内取值和 `bsum`、块内位置加权和 `bpos = Σ v*k`（k 从 0 起）
+/// 与全局最大值。全部运算在栈上完成，索引均由前置长度检查或切片迭代器担保。
+#[inline]
+fn decode_block(payload: &[u8], w: u32, max_value: &mut u32) -> (u64, u64) {
+    let mut bsum = 0u64;
+    let mut bpos = 0u64;
+    let mut put = |k: u64, v: u32| {
+        bsum += v as u64;
+        bpos += (v as u64) * k;
+        if v > *max_value {
+            *max_value = v;
+        }
+    };
+    match w {
+        // 位宽 0：64 个取值全为 0，载荷为空。
+        0 => {}
+        // 8/16/32 位宽下每个取值恰好对齐 1/2/4 字节，直接按小端定长解包。
+        8 => {
+            for (k, &byte) in payload.iter().enumerate() {
+                put(k as u64, byte as u32);
+            }
+        }
+        16 => {
+            for (k, c) in payload.chunks_exact(2).enumerate() {
+                put(k as u64, u16::from_le_bytes([c[0], c[1]]) as u32);
+            }
+        }
+        32 => {
+            for (k, c) in payload.chunks_exact(4).enumerate() {
+                put(k as u64, u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        // 其余位宽（1..=31 的非 8 倍数）走通用 LSB 位流读取器。
+        _ => {
+            let mut rd = BitReader::new(payload);
+            for k in 0..VALUES_PER_BLOCK as u64 {
+                put(k, rd.take(w));
+            }
+        }
+    }
+    (bsum, bpos)
+}
+
 /// 逐项返回批量位流的统计量与加权得分；错误码见 Code。
+///
+/// 与现状实现/朴素参照逐字节同构地走查格式，错误检查顺序一致，因此五类致命
+/// 错误返回同一编号；不做任何堆分配，也不会 panic。位置加权和按 i128 整数
+/// 精确累加，最后一次性套用 `偏置 * 取值数 + 步长 * 位置加权和`，与整数精确
+/// 参照同一个表达式求值。
 pub fn scan_pack(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (m, bias, step) = header(data)?;
+    let mut off = 32usize;
+
+    let mut value_sum = 0u64;
+    let mut max_value = 0u32;
+    let mut digest = 0u32;
+    // 全局位置加权和：Σ v * 全局序号（从 0 起），i128 容纳全部合法规模。
+    let mut pos_sum = 0i128;
+    let mut base = 0i128;
+
+    for _b in 0..m {
+        if off + 1 > data.len() {
+            return Err(Code::LengthMismatch);
+        }
+        let w = data[off] as u32;
+        if w > MAX_WIDTH {
+            return Err(Code::WidthOutOfRange);
+        }
+        off += 1;
+        let need = 8 * w as usize;
+        if off + need > data.len() {
+            return Err(Code::LengthMismatch);
+        }
+        let payload = &data[off..off + need];
+        off += need;
+
+        let (bsum, bpos) = decode_block(payload, w, &mut max_value);
+        value_sum += bsum;
+        digest ^= block_mix(w, bsum);
+        // 块内序号 k 对应全局序号 base+k：Σ v*(base+k) = base*bsum + bpos。
+        pos_sum += base * (bsum as i128) + (bpos as i128);
+        base += VALUES_PER_BLOCK as i128;
+    }
+
+    let extra = data.len() - off;
+    if extra >= 8 {
+        return Err(Code::LengthMismatch);
+    }
+
+    let values = (m * VALUES_PER_BLOCK) as u64;
+    let score = bias * (values as f64) + step * (pos_sum as f64);
+    Ok(Report {
+        blocks: m as u64,
+        values,
+        value_sum,
+        max_value,
+        digest,
+        residues: extra as u64,
+        score,
+    })
 }
